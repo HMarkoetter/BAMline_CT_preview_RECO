@@ -13,7 +13,7 @@ import csv
 import cv2                                      #to install package with pycharm by finding "opencv-python"
 from scipy.ndimage.filters import gaussian_filter, median_filter
 import pvaccess as pva                          #to install package with pycharm search for "pvapy"
-#import algotom.prep.removal as rem
+import algotom.prep.removal as rem
 #import algotom.prep.calculation as calc
 from pathlib import Path
 
@@ -30,6 +30,19 @@ ANGLE_DATASET_CANDIDATES = (
     'SAMPLE_W',
     'SAMPLE_MICOS_piezos'
 )
+
+# Phase retrieval (Paganin) filters across detector rows, so each reconstructed
+# row needs its neighbours: the preview filters a slab around the slice and the
+# volume reads this many extra rows above and below every block.
+PHASE_ROW_MARGIN = 32
+# tomopy runs phase retrieval in a multiprocessing.Pool (one process per core
+# by default); Windows/Python 3.7 cannot handle pools above ~61 processes.
+PHASE_NCORE = min(os.cpu_count() or 1, 32)
+
+def _remove_all_stripe_worker(args):
+    """Pool worker for algotom stripe removal on one sinogram (module level so Windows spawn can pickle it)."""
+    sinogram, snr, la_size, sm_size = args
+    return rem.remove_all_stripe(sinogram, snr, la_size, sm_size)
 
 #Install ImageJ-PlugIn: EPICS AreaDetector NTNDA-Viewer, look for the channel specified here under channel_name, consider multiple users on servers!!!
 channel_name = 'BAMline:CTReco_I'
@@ -63,6 +76,10 @@ class On_the_fly_CT_tester(Ui_on_the_fly_Window, Q_on_the_fly_Window):
         self.spinBox_DF.valueChanged.connect(self.check)
         self.spinBox_back_illumination.valueChanged.connect(self.check)
         self.spinBox_ringradius.valueChanged.connect(self.check)
+        self.checkBox_stripes.stateChanged.connect(self.check)
+        self.stripes_snr.valueChanged.connect(self.check)
+        self.stripes_la_size.valueChanged.connect(self.check)
+        self.stripes_sm_size.valueChanged.connect(self.check)
         self.COR.valueChanged.connect(self.check)
         self.COR_roll.valueChanged.connect(self.check)
         self.COR_roll.valueChanged.connect(self.rotation_correction)
@@ -156,10 +173,10 @@ class On_the_fly_CT_tester(Ui_on_the_fly_Window, Q_on_the_fly_Window):
         #check what is still in RAM and does not need to be updated
          required_state = ('Norm', 'slice_in_ram', 'ringradius_in_RAM', 'spinBox_DF_in_ram',
                            'spinBox_back_illumination_in_ram', 'number_of_FFs_in_ram',
-                           'FF_before_after_in_ram')
+                           'FF_before_after_in_ram', 'stripes_in_ram')
          if not all(hasattr(self, name) for name in required_state):
              return
-         if self.slice_in_ram != self.slice_number.value() or self.ringradius_in_RAM != self.spinBox_ringradius.value() or self.spinBox_DF_in_ram != self.spinBox_DF.value() or self.spinBox_back_illumination_in_ram != self.spinBox_back_illumination.value() or self.number_of_FFs_in_ram != self.spinBox_number_FFs.value() or self.FF_before_after_in_ram != self.FF_before_after_checkbox.isChecked():
+         if self.slice_in_ram != self.slice_number.value() or self.ringradius_in_RAM != self.spinBox_ringradius.value() or self.stripes_in_ram != self.norm_stripe_state() or self.spinBox_DF_in_ram != self.spinBox_DF.value() or self.spinBox_back_illumination_in_ram != self.spinBox_back_illumination.value() or self.number_of_FFs_in_ram != self.spinBox_number_FFs.value() or self.FF_before_after_in_ram != self.FF_before_after_checkbox.isChecked():
              self.load()
          else:
              self.reconstruct()
@@ -170,6 +187,8 @@ class On_the_fly_CT_tester(Ui_on_the_fly_Window, Q_on_the_fly_Window):
     def buttons_deactivate_all(self):
         self.comboBox_180_360.setEnabled(False)
         self.spinBox_ringradius.setEnabled(False)
+        for stripe_widget in (self.checkBox_stripes, self.stripes_snr, self.stripes_la_size, self.stripes_sm_size):
+            stripe_widget.setEnabled(False)
         self.spinBox_DF.setEnabled(False)
         self.spinBox_back_illumination.setEnabled(False)
         self.spinBox_number_FFs.setEnabled(False)
@@ -208,6 +227,8 @@ class On_the_fly_CT_tester(Ui_on_the_fly_Window, Q_on_the_fly_Window):
     def buttons_activate_load(self):
         self.comboBox_180_360.setEnabled(True)
         self.spinBox_ringradius.setEnabled(True)
+        for stripe_widget in (self.checkBox_stripes, self.stripes_snr, self.stripes_la_size, self.stripes_sm_size):
+            stripe_widget.setEnabled(True)
         self.spinBox_DF.setEnabled(True)
         self.spinBox_back_illumination.setEnabled(True)
         self.spinBox_number_FFs.setEnabled(True)
@@ -329,7 +350,8 @@ class On_the_fly_CT_tester(Ui_on_the_fly_Window, Q_on_the_fly_Window):
             'path_klick', 'vol_proxy', 'graph', 'unwrapped', 'span', 'w',
             'Norm', 'Norm_vol', 'slice_in_ram', 'ringradius_in_RAM',
             'spinBox_DF_in_ram', 'spinBox_back_illumination_in_ram',
-            'number_of_FFs_in_ram', 'FF_before_after_in_ram',
+            'number_of_FFs_in_ram', 'FF_before_after_in_ram', 'stripes_in_ram',
+            'phase_preview_key', 'phase_preview_row_cache',
             'number_of_projections', 'number_of_used_projections',
             'last_zero_proj', 'pixel_proxy', 'energy_proxy', 'distance_proxy',
             'path_in', 'last_folder', 'namepart', 'filetype', 'base_folder',
@@ -653,6 +675,10 @@ class On_the_fly_CT_tester(Ui_on_the_fly_Window, Q_on_the_fly_Window):
         self.Norm = numpy.divide(numpy.subtract(Sino, self.spinBox_DF.value()), numpy.subtract(FFmean, self.spinBox_DF.value() + self.spinBox_back_illumination.value()))
         #self.Norm = numpy.divide(Sino, FFmean)
         print('Norm shape', self.Norm.shape)
+        # with phase retrieval on, the preview uses phase_preview_row() (stripes removed there) instead of self.Norm
+        if self.checkBox_stripes.isChecked() and not self.checkBox_phase_2.isChecked():
+            self.Norm = self.remove_stripes(self.Norm[:, numpy.newaxis, :])[:, 0, :]
+        self.stripes_in_ram = self.norm_stripe_state()
         self.spinBox_DF_in_ram = self.spinBox_DF.value()
         self.spinBox_back_illumination_in_ram = self.spinBox_back_illumination.value()
         self.number_of_FFs_in_ram = number_of_flats
@@ -718,6 +744,99 @@ class On_the_fly_CT_tester(Ui_on_the_fly_Window, Q_on_the_fly_Window):
 
 
 
+    def normalize_rows(self, row_start, row_stop):
+        """Dark/flat-normalised, ring-corrected projections for detector rows [row_start, row_stop).
+
+        Returns float32 [projections, rows, columns], same processing as load() / reconstruct_all().
+        """
+        number_of_flats = self.spinBox_number_FFs.value()
+        rows = slice(row_start, row_stop)
+        if self.FF_before_after_checkbox.isChecked():
+            FFmean = (numpy.mean(self.vol_proxy[-number_of_flats:, rows, :], axis=0, dtype=numpy.float32) +
+                      numpy.mean(self.vol_proxy[:number_of_flats, rows, :], axis=0, dtype=numpy.float32)) / 2
+            Sino = self.vol_proxy[number_of_flats:-number_of_flats, rows, :].astype(numpy.float32)
+        else:
+            FFmean = numpy.mean(self.vol_proxy[:number_of_flats, rows, :], axis=0, dtype=numpy.float32)
+            Sino = self.vol_proxy[number_of_flats:, rows, :].astype(numpy.float32)
+
+        norm = numpy.divide(
+            Sino - self.spinBox_DF.value(),
+            FFmean - self.spinBox_DF.value() - self.spinBox_back_illumination.value(),
+            dtype=numpy.float32,
+        )
+
+        if self.checkBox_stripes.isChecked():
+            norm = self.remove_stripes(norm)
+
+        if self.spinBox_ringradius.value() != 0:
+            proj_sum = numpy.mean(norm, axis=0)
+            proj_sum_filtered = median_filter(proj_sum, size=(1, self.spinBox_ringradius.value()), mode='nearest')
+            correction_map = numpy.clip(numpy.divide(proj_sum, proj_sum_filtered), 0.5, 2.0)
+            norm /= correction_map
+        return norm
+
+    def stripe_settings(self):
+        """Current algotom stripe-removal settings, or None when it is off."""
+        if not self.checkBox_stripes.isChecked():
+            return None
+        return (self.stripes_snr.value(), self.stripes_la_size.value(), self.stripes_sm_size.value())
+
+    def norm_stripe_state(self):
+        """Stripe settings that self.Norm (single-row preview without phase retrieval) was built with."""
+        return None if self.checkBox_phase_2.isChecked() else self.stripe_settings()
+
+    def remove_stripes(self, norm):
+        """algotom remove_all_stripe on every sinogram (axis 1) of normalised data [projections, rows, columns]."""
+        snr, la_size, sm_size = self.stripe_settings()
+        t0 = time.time()
+        norm = numpy.nan_to_num(norm, copy=False, nan=1.0, posinf=1.0, neginf=1.0)
+        if norm.shape[1] == 1:
+            out = rem.remove_all_stripe(norm[:, 0, :], snr, la_size, sm_size)[:, numpy.newaxis, :]
+        else:
+            # one sinogram per task; processes are ~7x faster than algotom's thread backend here
+            # (joblib's process backend does not start on this Python 3.7 / Windows env)
+            jobs = [(numpy.ascontiguousarray(norm[:, r, :]), snr, la_size, sm_size) for r in range(norm.shape[1])]
+            with multiprocessing.Pool(min(PHASE_NCORE, len(jobs))) as pool:
+                out = numpy.stack(pool.map(_remove_all_stripe_worker, jobs, chunksize=1), axis=1)
+        print('algotom stripe removal (snr {}, la {}, sm {}) on {} sinograms: {:.1f} s'.format(
+            snr, la_size, sm_size, norm.shape[1], time.time() - t0))
+        return numpy.asarray(out, dtype=numpy.float32)
+
+    def phase_retrieval(self, transmission):
+        """Paganin phase retrieval on normalised transmission [projections, rows, columns].
+
+        Applied before -log, as tomopy expects. tomopy's filter loses its
+        normalisation for an odd number of rows (1 row -> x0.22 at alpha 1e-3),
+        so an odd row count is padded by one replicated row and cropped again.
+        """
+        rows = transmission.shape[1]
+        transmission = numpy.nan_to_num(transmission, copy=False, nan=1.0, posinf=1.0, neginf=1.0)
+        if rows % 2:
+            transmission = numpy.concatenate([transmission, transmission[:, -1:, :]], axis=1)
+        transmission = tomopy.prep.phase.retrieve_phase(transmission,
+                                                        pixel_size=self.pixel_size.value() / 1e4,
+                                                        dist=self.doubleSpinBox_distance_2.value(),
+                                                        energy=self.doubleSpinBox_Energy_2.value(),
+                                                        alpha=self.doubleSpinBox_alpha_2.value(),
+                                                        pad=True, ncore=PHASE_NCORE)
+        return transmission[:, :rows, :]
+
+    def phase_preview_row(self):
+        """Phase-retrieved sinogram of the current slice, filtered as part of a slab of neighbouring rows."""
+        slice_idx = self.slice_number.value()
+        key = (self.path_klick, slice_idx, self.spinBox_DF.value(), self.spinBox_back_illumination.value(),
+               self.spinBox_number_FFs.value(), self.FF_before_after_checkbox.isChecked(),
+               self.spinBox_ringradius.value(), self.stripe_settings(), self.pixel_size.value(), self.doubleSpinBox_distance_2.value(),
+               self.doubleSpinBox_Energy_2.value(), self.doubleSpinBox_alpha_2.value())
+        if getattr(self, 'phase_preview_key', None) != key:
+            row_start = max(0, slice_idx - PHASE_ROW_MARGIN)
+            row_stop = min(self.vol_proxy.shape[1], slice_idx + PHASE_ROW_MARGIN)
+            print('phase retrieval on rows', row_start, 'to', row_stop, 'for preview slice', slice_idx)
+            slab = self.phase_retrieval(self.normalize_rows(row_start, row_stop))
+            self.phase_preview_row_cache = numpy.ascontiguousarray(slab[:, slice_idx - row_start, :])
+            self.phase_preview_key = key
+        return self.phase_preview_row_cache
+
     def reconstruct(self):
 
         # grey out the buttons while program is busy
@@ -762,7 +881,11 @@ class On_the_fly_CT_tester(Ui_on_the_fly_Window, Q_on_the_fly_Window):
 
         # create one sinogram in the form [z, y, x]
         transposed_sinos = numpy.zeros((projection_count, 1, self.full_size), dtype=numpy.float32)
-        transposed_sinos[:,0,:] = self.Norm[self.last_zero_proj:self.last_zero_proj + projection_count, :]
+        if self.checkBox_phase_2.isChecked():
+            # phase retrieval needs neighbouring rows and runs on transmission, before padding and -log
+            transposed_sinos[:, 0, :] = self.phase_preview_row()[self.last_zero_proj:self.last_zero_proj + projection_count, :]
+        else:
+            transposed_sinos[:, 0, :] = self.Norm[self.last_zero_proj:self.last_zero_proj + projection_count, :]
 
         print('transposed sinos is ', transposed_sinos.shape)
 
@@ -791,17 +914,6 @@ class On_the_fly_CT_tester(Ui_on_the_fly_Window, Q_on_the_fly_Window):
 
         extended_sinos = numpy.nan_to_num(extended_sinos, copy=True, nan=1.0, posinf=1.0, neginf=1.0)
         print('extended_sinos.shape', extended_sinos.shape)
-
-        #apply phase retrieval if desired
-        if self.checkBox_phase_2.isChecked() == True:
-            print('applying phase contrast')
-            print('TEST')
-            extended_sinos = tomopy.prep.phase.retrieve_phase(extended_sinos, pixel_size=self.pixel_size.value() / 1e4,
-                                                              dist=self.doubleSpinBox_distance_2.value(),
-                                                              energy=self.doubleSpinBox_Energy_2.value(),
-                                                              alpha=self.doubleSpinBox_alpha_2.value(), pad=True,
-                                                              ncore=None, nchunk=None)
-            #extended_sinos = tomopy.prep.phase.retrieve_phase(extended_sinos, pixel_size=0.0001, dist=self.doubleSpinBox_distance_2.value(), energy=self.doubleSpinBox_Energy_2.value(), alpha=self.doubleSpinBox_alpha_2.value(), pad=True, ncore=None, nchunk=None)
 
         print('ring_filter sino_shape', extended_sinos[:,0,:].shape)
 
@@ -1021,6 +1133,7 @@ class On_the_fly_CT_tester(Ui_on_the_fly_Window, Q_on_the_fly_Window):
             csv_writer.writerow(['Dark field value              ', str(self.spinBox_DF.value()),' '])
             csv_writer.writerow(['Back illumination value       ', str(self.spinBox_back_illumination.value()),' '])
             csv_writer.writerow(['Ring handling radius          ', str(self.spinBox_ringradius.value()),' '])
+            csv_writer.writerow(['algotom stripes (snr,la,sm)   ', str(self.stripe_settings()), ' '])
             csv_writer.writerow(['Rotation offset               ', str(self.Offset_Angle.value()), ' '])
             csv_writer.writerow(['Rotation speed [°/image]      ', str(self.speed_W.value()), ' '])
             csv_writer.writerow(['Phase retrieval               ', str(self.checkBox_phase_2.isChecked()), ' '])
@@ -1039,81 +1152,38 @@ class On_the_fly_CT_tester(Ui_on_the_fly_Window, Q_on_the_fly_Window):
 
         #divide volume into blocks and reconstruct them one by one in order to save RAM
         #self.vol_proxy_crop = self.vol_proxy[:,self.spinBox_first.value():self.spinBox_last.value(),:]
+        # first/last slice are both included; the last block is shortened instead of running past 'last'
+        volume_stop = self.spinBox_last.value() + 1
+        number_of_blocks = math.ceil((volume_stop - self.spinBox_first.value()) / self.block_size)
+        use_phase = self.checkBox_phase_2.isChecked()
         i = 0
-        while (i < math.ceil((self.spinBox_last.value() - self.spinBox_first.value()) / self.block_size)):
+        while i < number_of_blocks:
 
-            print('Reconstructing block', i + 1, 'of',
-                  math.ceil((self.spinBox_last.value() - self.spinBox_first.value()) / self.block_size))
+            print('Reconstructing block', i + 1, 'of', number_of_blocks)
 
             start_idx = i * self.block_size + self.spinBox_first.value()
-            end_idx = (i + 1) * self.block_size + self.spinBox_first.value()
-            number_of_flats = self.spinBox_number_FFs.value()
+            end_idx = min((i + 1) * self.block_size + self.spinBox_first.value(), volume_stop)
 
-            if self.FF_before_after_checkbox.isChecked():
-                FFs_vol_1 = self.vol_proxy[-number_of_flats:, start_idx:end_idx, :]
-                FFs_vol_2 = self.vol_proxy[:number_of_flats, start_idx:end_idx, :]
-                FFmean_vol_1 = numpy.mean(FFs_vol_1, axis=0, dtype=numpy.float32)
-                FFmean_vol_2 = numpy.mean(FFs_vol_2, axis=0, dtype=numpy.float32)
-                FFmean_vol = (FFmean_vol_1 + FFmean_vol_2) / 2
-                print('Flat fields before and after:', number_of_flats, '+', number_of_flats, FFmean_vol.shape)
+            # phase retrieval mixes neighbouring rows: filter the block with a margin
+            # above/below and crop it again, otherwise every block edge shows a seam
+            margin_start = max(0, start_idx - PHASE_ROW_MARGIN) if use_phase else start_idx
+            margin_stop = min(self.vol_proxy.shape[1], end_idx + PHASE_ROW_MARGIN) if use_phase else end_idx
 
-                Sino_vol = self.vol_proxy[
-                    number_of_flats:-number_of_flats, start_idx:end_idx, :].astype(
-                    numpy.float32)
-            else:
-                FFs_vol = self.vol_proxy[:number_of_flats, start_idx:end_idx, :]
-                FFmean_vol = numpy.mean(FFs_vol, axis=0, dtype=numpy.float32)
-                print('Flat fields before:', number_of_flats, FFmean_vol.shape)
-                Sino_vol = self.vol_proxy[number_of_flats:, start_idx:end_idx, :].astype(numpy.float32)
-
-            self.Norm_vol = numpy.divide(
-                Sino_vol - self.spinBox_DF.value(),
-                FFmean_vol - self.spinBox_DF.value() - self.spinBox_back_illumination.value(),
-                dtype=numpy.float32,
-            )
+            self.Norm_vol = self.normalize_rows(margin_start, margin_stop)
             print('sinogram shape', self.Norm_vol.shape)
 
-            # Ring artifact handling
-            if self.spinBox_ringradius.value() != 0:
-
-                self.proj_sum = numpy.mean(self.Norm_vol, axis=0)
-                print('proj_sum dimensions', self.proj_sum.shape)
-                proj_sum_filtered = median_filter(self.proj_sum, size= (1, self.spinBox_ringradius.value()), mode='nearest')
-                print('proj_sum_filtered dimensions', proj_sum_filtered.shape)
-                correction_map_vol = numpy.divide(self.proj_sum, proj_sum_filtered)
-                correction_map_vol = numpy.clip(correction_map_vol, 0.5, 2.0)
-                print('correction_map_vol dimensions', correction_map_vol.shape, 'correction_map min vs max',
-                      numpy.amin(correction_map_vol), numpy.amax(correction_map_vol))
-
-                j = 0
-                while j < self.Norm_vol.shape[0]:
-                    self.Norm_vol[j, :,:] = numpy.divide(self.Norm_vol[j, :,:], correction_map_vol)
-                    j = j + 1
-                print('Norm_vol.shape', self.Norm_vol.shape)
-
-
-                print('finished ring handling')
-            else:
-                print('did not do ring handling')
-
-            #extend data, take logarithm, remove NaN-values
             extended_sinos = self.Norm_vol[self.last_zero_proj : min(self.last_zero_proj + self.number_of_used_projections, self.Norm_vol.shape[0]), :, :]
 
+            #apply phase retrieval if desired (on transmission, before padding and -log)
+            if use_phase:
+                extended_sinos = self.phase_retrieval(extended_sinos)
+            extended_sinos = extended_sinos[:, start_idx - margin_start : end_idx - margin_start, :]
+            del self.Norm_vol
+
+            #extend data, take logarithm, remove NaN-values
             extended_sinos = tomopy.misc.morph.pad(extended_sinos, axis=2, npad=round(self.extend_FOV_fixed_ImageJ_Stream * self.full_size), mode='edge')
             extended_sinos = tomopy.minus_log(extended_sinos)
-            #extended_sinos = (extended_sinos + 9.68) * 1000  # conversion factor to uint
-            extended_sinos = numpy.nan_to_num(extended_sinos, copy=True, nan=1.0, posinf=1.0, neginf=1.0)
-
-            #apply phase retrieval if desired
-            if self.checkBox_phase_2.isChecked() == True:
-                print('TEST')
-                extended_sinos = tomopy.prep.phase.retrieve_phase(extended_sinos, pixel_size=self.pixel_size.value()/1e4,
-                                                                  dist=self.doubleSpinBox_distance_2.value(),
-                                                                  energy=self.doubleSpinBox_Energy_2.value(),
-                                                                  alpha=self.doubleSpinBox_alpha_2.value(), pad=True,
-                                                                  ncore=None, nchunk=None)
-
-                #extended_sinos = tomopy.prep.phase.retrieve_phase(extended_sinos, pixel_size=0.0001, dist=self.doubleSpinBox_distance_2.value(), energy=self.doubleSpinBox_Energy_2.value(), alpha=self.doubleSpinBox_alpha_2.value(), pad=True, ncore=None, nchunk=None)
+            extended_sinos = numpy.nan_to_num(extended_sinos, copy=False, nan=1.0, posinf=1.0, neginf=1.0)
 
             projection_count = extended_sinos.shape[0]
             theta = new_list[:projection_count]
