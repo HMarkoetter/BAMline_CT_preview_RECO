@@ -102,7 +102,7 @@ Rotation axis:
 * **HDF5 panel:** tries `CT_MICOS_W`, `AEROTECH_W`, `SAMPLE_MICOS_W1`, `SAMPLE_MICOS_W2`, `SAMPLE_HUBER_W`, `SAMPLE_W` and `SAMPLE_MICOS_piezos`, uses the first one that contains a forward 180°/360° scan, and lists the valid ones in a drop-down.
 * **GPT_parallel:** hard-coded to `SAMPLE_MICOS_piezos`; the alternatives are present as comments in the script and must be swapped in by hand if a different rotation stage was used.
 
-### Processing features (HDF5 panel)
+### Processing features (both programs)
 
 * Flat-field normalization with configurable dark-field and back-illumination offsets; flat fields before only, or before and after the scan.
 * Optional ring correction using a median-filtered projection mean (ring radius).
@@ -113,29 +113,29 @@ Rotation axis:
 * 180° centered and 360° off-axis reconstruction configurations.
 * TomoPy reconstruction or ASTRA/CUDA `FBP_CUDA`.
 * Circular masking, cropping and output scaling (32-bit float or 16-bit integer with a chosen grey-value window).
-* Blockwise full-volume reconstruction, **64 detector rows** per block; the last block stops at the selected last slice.
+* Blockwise full-volume reconstruction (HDF5 panel: **64 detector rows** per block); the last block stops at the selected last slice.
 * TIFF or HDF5 volume output.
-* Publication of preview images through EPICS PVAccess on channel `BAMline:CTReco_I`, intended for an ImageJ EPICS AreaDetector viewer.
+* Publication of preview images through EPICS PVAccess (HDF5 panel: channel `BAMline:CTReco_I`), intended for an ImageJ EPICS AreaDetector viewer.
 
 ### Differences in `on_the_fly_CT_GPT_parallel.py`
 
+Phase retrieval, stripe removal, flat-field handling, last-block clipping, HDF5 data type and UI loading work as in the HDF5 panel. Remaining differences:
+
 * Blocks of **256 detector rows**; PVAccess channel `BAMline:CTReco_H`.
-* Phase retrieval is applied after −log, to the padded sinograms and without a row margin. TomoPy's filter expects transmission (before −log), so results differ from the HDF5 panel, and block joins can show seams.
-* No algotom stripe removal (only the median-filter ring correction); the stripe widgets in the shared UI file have no effect in this script.
-* The full-volume path uses only the flat fields before the scan (frames `0` to `n−2`, i.e. one fewer than set), even if "flat fields before and after" is selected.
-* HDF5 volume output is always written as `uint16`.
-* The UI file is loaded by relative path, so the script must be started from the `BAMline_on_the_fly_CT-reco` folder.
+* The test reconstruction computes a batch of 127 CORs around the set value and displays cached slices while the COR stays inside that batch; changing any other reconstruction setting recomputes the batch.
+* Rotation start: the last still projection is found as the last angle that rounds below 1°, plus 3 frames; the HDF5 panel uses the first moving frame plus 2. The two programs can therefore start the angle list a few projections apart (7 projections, about 0.5°, on a 0.072°/frame scan), so their slices are slightly rotated against each other.
+* TIFF slice numbers start at `0000` for the first reconstructed slice (HDF5 panel: `0001`).
 * Sets the NumExpr thread environment variables to 128; tune thread settings to the actual workstation.
 
 ### Output
 
-The program writes a reconstruction-parameter CSV file (`<scan>_parameter.csv`) and the reconstructed volume. TIFF slices go to `<chosen folder>/<parent folder of the scan>/<scan>_reco/`; an HDF5 volume is written as `<chosen folder>/<parent folder of the scan>/<scan>_reco.h5`. The HDF5 output uses a dataset named `Volume` (HDF5 panel: same data type as the slices, `uint16` or `float32`) and copies `/entry/instrument/NDAttributes` and `/entry/instrument/performance` from the input file.
+The program writes a reconstruction-parameter CSV file (`<scan>_parameter.csv`) and the reconstructed volume. TIFF slices go to `<chosen folder>/<parent folder of the scan>/<scan>_reco/`; an HDF5 volume is written as `<chosen folder>/<parent folder of the scan>/<scan>_reco.h5`. The HDF5 output uses a dataset named `Volume` (same data type as the slices, `uint16` or `float32`) and copies `/entry/instrument/NDAttributes` and `/entry/instrument/performance` from the input file.
 
 ### Important implementation notes
 
 * The code estimates a constant angular increment from the recorded angles and constructs an evenly spaced angle list. This approximation should be checked for scans with acceleration, irregular triggering or dropped frames.
 * Flat fields are assumed at the start of the image stack (and optionally at the end).
-* Phase retrieval and stripe removal on full volumes need a lot of RAM: a 2160-row, 2500-projection scan peaked at about 48 GB with the HDF5 panel.
+* Phase retrieval and stripe removal on full volumes need a lot of RAM: a 2160-row, 2500-projection scan peaked at about 48 GB with the HDF5 panel (64-row blocks); GPT_parallel's 256-row blocks need more.
 
 ## 4. Choosing a workflow
 
